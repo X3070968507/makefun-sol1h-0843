@@ -28,8 +28,11 @@ same bars produce identical action logs.
   closes stretched far above their trailing mean and for a sharp 2h fade
   against the blend. Only delivered bars are used — no lookahead.
 - **Exposure** follows market breadth: the share of the universe with
-  positive 5h momentum sets a gross target between 30% and 92%, split
-  across at most four names, each capped at 23.5% of equity.
+  positive 5h momentum sets a gross target between 15% and 90%, split
+  across at most three names, each capped at 17-21% of equity (the cap
+  grows with breadth). Fresh entries open only on a 2-bar cadence, and
+  an equity drawdown brake scales gross down when the book is already
+  well off its peak.
 - **Hysteresis**: entry needs a clearly positive score; holding only
   needs the score to stay above a lower exit line, avoiding fee churn.
 - **Exits**: volatility-scaled hard stop, trailing stop after a run,
@@ -43,8 +46,17 @@ same bars produce identical action logs.
 
 ## Development results
 
-Local grading on the kit's dev window is reported here once run; see the
-commit history for the iterations behind the final parameters.
+Kit `grade-local` (process driver) on the published 136-bar dev window:
+net PnL **-65.59 USDC** on 10,000 USDC paper capital, 38 trades across
+7 symbols, max drawdown **2.94%**, all guardrails compliant (the dev
+window itself fell hard; an equal-weight buy-and-hold of the universe
+lost roughly 850 USDC over the same bars). Because the scored window is
+72 bars, parameters were chosen on rolling 72-bar slices of the dev
+data (17 slices, 4-bar step, fills modelled at next open with the
+harness fee/slippage/impact): median net PnL -37.03 USDC, mean -31.28,
+median excess over equal-weight buy-and-hold +257.04 USDC, at least 16
+trades and at most 2.94% drawdown in every slice. See the commit
+history for the iterations behind the final parameters.
 
 ---
 
