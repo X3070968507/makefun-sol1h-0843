@@ -1,0 +1,262 @@
+"""Deterministic 1h-bar paper-trading bot for a 72-bar forward window.
+
+Strategy (long only, no lookahead -- only bars already delivered are used):
+
+* Multi-horizon momentum: 2h/5h/11h/23h close-to-close returns (shorter
+  horizons stand in while history is still short, since the scored window
+  may start with no warm-up), blended with fixed weights.
+* Extension penalty: a close stretched far above its trailing mean is
+  discounted, so the bot prefers trends that are still buyable over
+  vertical moves that are likely to snap back before the next open fill.
+* Breadth exposure tiers: the fraction of the universe with positive 5h
+  momentum sets the gross exposure target, so the book leans in when the
+  whole complex rises and stays light when only one name is moving.
+* Hysteresis: entering needs a clearly positive score; holding only needs
+  the score to stay above a much lower exit line, which avoids paying the
+  round-trip fee/slippage for noise around a single threshold.
+* Risk exits: a volatility-scaled hard stop, a trailing stop once a trade
+  has run, a momentum-flip exit, and a time stop for stale positions.
+* Cooldowns after exits (longer after a hard stop) so a name that just
+  failed is not immediately re-bought on the next bar's noise.
+* Late-window relaxation: the window is 72 scored bars and the guardrail
+  needs at least 8 trades, so if fills are still short of that pace in the
+  last third, entry thresholds step down; conversely, fresh entries late
+  in the window must clear a higher bar because they have fewer bars left
+  to earn back their costs.  Orders fill at the next bar's open, so no
+  new entry is started on the final bars.
+
+Everything is a pure function of the delivered bars and account state:
+no clock, no environment, no randomness, sorted iteration everywhere.
+"""
+
+import math
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
+import makefun_bars  # noqa: E402
+
+WINDOW_BARS = 72          # scored bars in the forward window
+MIN_TRADES = 8            # guardrail: at least this many filled trades
+MAX_NAMES = 4             # at most this many simultaneous positions
+MAX_WEIGHT = 0.235        # per-name cap, inside the 25% harness cap
+CASH_RESERVE = 0.02       # keep 2% of equity unspent
+ENTRY_SLIP_BPS = 150      # reject an entry that gaps too far by next open
+EXIT_SLIP_BPS = 300       # exits must get out even on a gap
+MAX_IMPACT_BPS = 40       # skip entries whose pool impact alone is dear
+
+# (lookback bars, weight) for the momentum blend.
+HORIZONS = ((2, 0.30), (5, 0.35), (11, 0.25), (23, 0.10))
+
+
+class Bot:
+    def __init__(self):
+        self.closes = {}      # symbol -> [close, ...] in delivery order
+        self.peak = {}        # symbol -> highest close since entry
+        self.entered_at = {}  # symbol -> scored seq when the buy filled
+        self.cooldown = {}    # symbol -> scored seq before which no re-entry
+        self.trades = 0       # filled orders seen so far
+
+    # -- feature helpers -------------------------------------------------
+    @staticmethod
+    def _ret(closes, horizon):
+        if len(closes) <= horizon:
+            return None
+        return closes[-1] / closes[-1 - horizon] - 1.0
+
+    @staticmethod
+    def _vol(closes):
+        rets = [math.log(closes[i] / closes[i - 1])
+                for i in range(max(1, len(closes) - 12), len(closes))]
+        if len(rets) < 3:
+            return 0.004
+        mean = sum(rets) / len(rets)
+        var = sum((r - mean) ** 2 for r in rets) / len(rets)
+        return min(0.03, max(0.0015, math.sqrt(var)))
+
+    def _score(self, symbol):
+        """Blended momentum minus extension penalty; None if too little data."""
+        closes = self.closes.get(symbol, [])
+        if len(closes) < 4:
+            return None
+        total_w = 0.0
+        blended = 0.0
+        for horizon, weight in HORIZONS:
+            r = self._ret(closes, horizon)
+            if r is not None:
+                blended += weight * r
+                total_w += weight
+        if total_w == 0.0:
+            return None
+        blended /= total_w
+        window = closes[-24:]
+        mean = sum(window) / len(window)
+        extension = closes[-1] / mean - 1.0
+        penalty = 0.55 * max(0.0, extension - 0.012)
+        # A sharp last-2h reversal against the blend is discounted extra:
+        # fills happen at the next open, so a fading tape is a bad entry.
+        r2 = self._ret(closes, 2) or 0.0
+        fade = 0.30 * max(0.0, -r2) if blended > 0 else 0.0
+        return blended - penalty - fade
+
+    # -- main callback ---------------------------------------------------
+    def on_batch(self, state, batch):
+        scored = state.seq - state.warmup_bars
+        for bar in batch["bars"]:
+            self.closes.setdefault(bar["symbol"], []).append(int(bar["c"]))
+        for fill in batch["fills"]:
+            if fill["status"] != "filled":
+                continue
+            self.trades += 1
+            sym = fill["symbol"]
+            if fill["side"] == "buy":
+                self.entered_at[sym] = scored
+                closes = self.closes.get(sym)
+                if closes:
+                    self.peak[sym] = closes[-1]
+            else:
+                self.entered_at.pop(sym, None)
+                self.peak.pop(sym, None)
+        if state.warming_up:
+            return []
+
+        symbols = sorted(state.symbols)
+        scores = {s: self._score(s) for s in symbols}
+        vols = {s: self._vol(self.closes.get(s, [])) for s in symbols}
+        ranked = sorted((s for s in symbols if scores[s] is not None),
+                        key=lambda s: (-scores[s], s))
+
+        # Breadth: share of names with positive 5h momentum.
+        breadth_pool = [s for s in symbols
+                        if self._ret(self.closes.get(s, []), 5) is not None]
+        if breadth_pool:
+            breadth = sum(1 for s in breadth_pool
+                          if self._ret(self.closes[s], 5) > 0) / len(breadth_pool)
+        else:
+            breadth = 0.5
+        if breadth >= 0.70:
+            gross_target = 0.92
+        elif breadth >= 0.55:
+            gross_target = 0.78
+        elif breadth >= 0.40:
+            gross_target = 0.55
+        else:
+            gross_target = 0.30
+
+        # Entry threshold: firm early, relaxed late only if the trade
+        # count is behind the guardrail pace, firmer again for brand-new
+        # entries in the last bars (too little time to earn costs back).
+        threshold = 0.0025
+        behind = self.trades < MIN_TRADES
+        if behind and scored >= 48:
+            threshold *= 0.55
+        if behind and scored >= 60:
+            threshold *= 0.60
+        if scored >= 62 and not behind:
+            threshold *= 1.6
+        exit_line = -0.0012
+        if behind and scored >= 60:
+            exit_line = -0.0040  # hold on; churn only burns fees now
+
+        orders = []
+        selling = set()
+
+        # --- exits first -------------------------------------------------
+        for sym in sorted(state.positions):
+            holding = state.positions[sym]
+            value = state.value(sym, holding.qty)
+            if value <= 0 or holding.cost <= 0:
+                continue
+            gain = value / holding.cost - 1.0
+            closes = self.closes.get(sym, [])
+            if closes:
+                self.peak[sym] = max(self.peak.get(sym, closes[-1]), closes[-1])
+            peak = self.peak.get(sym)
+            peak_gain = (peak / closes[-1] - 1.0) if peak and closes else 0.0
+            held = scored - self.entered_at.get(sym, scored)
+            score = scores.get(sym)
+            r2 = self._ret(closes, 2) or 0.0
+
+            hard_stop = -min(0.035, max(0.014, 2.4 * vols[sym]))
+            trail_width = max(0.009, 1.5 * vols[sym])
+            reason = None
+            if gain <= hard_stop:
+                reason = "stop"
+            elif peak_gain >= trail_width and gain > 0.004:
+                reason = "trail"
+            elif score is not None and score < -0.0025 and r2 < 0 and held >= 3:
+                reason = "flip"
+            elif held >= 26 and gain < 0.003:
+                reason = "stale"
+            elif (score is not None and score < exit_line and held >= 5
+                    and sym not in ranked[:MAX_NAMES]):
+                reason = "fade"
+            if reason:
+                orders.append({"side": "sell", "symbol": sym, "qty": holding.qty,
+                               "max_slippage_bps": EXIT_SLIP_BPS})
+                selling.add(sym)
+                self.cooldown[sym] = scored + (7 if reason == "stop" else 4)
+
+        # --- entries -----------------------------------------------------
+        # No fresh entry so late that it cannot earn its costs back,
+        # unless the trade-count guardrail still needs fills.
+        if scored >= WINDOW_BARS - 3 and not behind:
+            return orders
+        held_names = [s for s in state.positions if s not in selling]
+        slots = MAX_NAMES - len(held_names)
+        if slots <= 0:
+            return orders
+
+        candidates = []
+        for sym in ranked:
+            if sym in state.positions or sym in selling:
+                continue
+            if scored < self.cooldown.get(sym, -1) and scores[sym] < 2.0 * threshold:
+                continue
+            if scores[sym] > threshold:
+                candidates.append(sym)
+            if len(candidates) >= slots:
+                break
+        # Guardrail rescue: very late and still short of trades, take the
+        # strongest name even on a merely non-negative score.
+        if not candidates and behind and scored >= 62:
+            for sym in ranked:
+                if sym not in state.positions and sym not in selling \
+                        and scores[sym] > -0.001:
+                    candidates = [sym]
+                    break
+        if not candidates:
+            return orders
+
+        # Size: split the gross target across held + new names, tilted by
+        # score, capped per name, funded only from cash on hand (sell
+        # proceeds from this same reply cannot fund buys).
+        names = held_names + candidates
+        per_name = gross_target / max(1, len(names))
+        cash_budget = max(0, state.cash - int(CASH_RESERVE * state.equity))
+        score_sum = sum(max(scores[s], 0.0) for s in candidates) or 1.0
+        for sym in candidates:
+            tilt = 0.75 + 0.5 * (max(scores[sym], 0.0) / score_sum) * len(candidates) / max(1, len(candidates))
+            target = int(min(MAX_WEIGHT, per_name * tilt) * state.equity)
+            spend = min(target, cash_budget, state.weight_room(sym))
+            if spend <= 0:
+                continue
+            impact = state.impact_bps(sym, spend)
+            if impact is not None and impact > MAX_IMPACT_BPS:
+                continue
+            orders.append({"side": "buy", "symbol": sym,
+                           "notional_quote_units": spend,
+                           "max_slippage_bps": ENTRY_SLIP_BPS})
+            cash_budget -= spend
+
+        cap = state.hello["caps"]["max_orders_per_bar"]
+        return orders[:cap]
+
+
+def main():
+    bot = Bot()
+    makefun_bars.run(bot.on_batch)
+
+
+if __name__ == "__main__":
+    main()
