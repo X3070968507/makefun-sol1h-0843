@@ -41,7 +41,7 @@ MIN_TRADES = 8            # guardrail: at least this many filled trades
 MAX_NAMES = 3             # at most this many simultaneous positions
 MAX_WEIGHT = 0.235        # per-name cap, inside the 25% harness cap
 CASH_RESERVE = 0.02       # keep 2% of equity unspent
-ENTRY_SLIP_BPS = 150      # reject an entry that gaps too far by next open
+ENTRY_SLIP_BPS = 100      # reject an entry that gaps too far by next open
 EXIT_SLIP_BPS = 300       # exits must get out even on a gap
 MAX_IMPACT_BPS = 40       # skip entries whose pool impact alone is dear
 
@@ -54,6 +54,11 @@ TRAIL = (0.005, 0.9)              # floor, vol multiple
 COOLDOWNS = (5, 3)               # bars after a stop / other exit
 MIN_HOLDS = (3, 5)               # bars before flip / fade exits
 # (breadth floor, gross target) tiers, checked top-down.
+EXTENSION = (0.012, 0.55)         # free stretch, penalty weight
+FADE_WEIGHT = 0.40                # discount for a 3h fade vs the blend
+EXIT_LINE = -0.0012               # hold while score stays above this
+PER_NAME_CAP = (0.17, 0.04)       # base cap + breadth-scaled extra
+DD_BRAKE = ((0.04, 0.40), (0.02, 0.70))  # equity drawdown -> gross scale
 BREADTH_TIERS = ((0.85, 0.90), (0.70, 0.65), (0.55, 0.35), (0.0, 0.15))
 
 
@@ -64,6 +69,7 @@ class Bot:
         self.entered_at = {}  # symbol -> scored seq when the buy filled
         self.cooldown = {}    # symbol -> scored seq before which no re-entry
         self.trades = 0       # filled orders seen so far
+        self.peak_equity = 0  # highest equity seen, for the drawdown brake
 
     # -- feature helpers -------------------------------------------------
     @staticmethod
@@ -100,11 +106,11 @@ class Bot:
         window = closes[-24:]
         mean = sum(window) / len(window)
         extension = closes[-1] / mean - 1.0
-        penalty = 0.55 * max(0.0, extension - 0.012)
+        penalty = EXTENSION[1] * max(0.0, extension - EXTENSION[0])
         # A sharp last-2h reversal against the blend is discounted extra:
         # fills happen at the next open, so a fading tape is a bad entry.
         r2 = self._ret(closes, 3) or 0.0
-        fade = 0.30 * max(0.0, -r2) if blended > 0 else 0.0
+        fade = FADE_WEIGHT * max(0.0, -r2) if blended > 0 else 0.0
         return blended - penalty - fade
 
     # -- main callback ---------------------------------------------------
@@ -148,6 +154,17 @@ class Bot:
                 gross_target = target
                 break
 
+        # Drawdown brake: if equity is already well off its peak, the
+        # regime is hurting this book; scale gross down until it recovers
+        # rather than averaging into the same tape at full size.
+        self.peak_equity = max(self.peak_equity, state.equity)
+        if self.peak_equity > 0:
+            drawdown = 1.0 - state.equity / self.peak_equity
+            for dd_floor, scale in DD_BRAKE:
+                if drawdown >= dd_floor:
+                    gross_target *= scale
+                    break
+
         # Entry threshold: firm early, relaxed late only if the trade
         # count is behind the guardrail pace, firmer again for brand-new
         # entries in the last bars (too little time to earn costs back).
@@ -159,7 +176,7 @@ class Bot:
             threshold *= 0.60
         if scored >= 62 and not behind:
             threshold *= 1.6
-        exit_line = -0.0012
+        exit_line = EXIT_LINE
         if behind and scored >= 60:
             exit_line = -0.0040  # hold on; churn only burns fees now
 
@@ -208,16 +225,14 @@ class Bot:
         if scored >= WINDOW_BARS - 3 and not behind:
             return orders
         held_names = [s for s in state.positions if s not in selling]
-        slots = MAX_NAMES - len(held_names)
-        if slots <= 0:
-            return orders
+        slots = max(0, MAX_NAMES - len(held_names))
 
         # Cadence: hourly score noise is not information; only open fresh
         # positions on a 2-bar rhythm (stops above still act every bar).
         # The guardrail rescue below may still act off-cadence late on.
         on_cadence = ENTRY_CADENCE <= 1 or scored % ENTRY_CADENCE == 1
         candidates = []
-        for sym in ranked:
+        for sym in ranked if slots > 0 else []:
             if sym in state.positions or sym in selling:
                 continue
             if scored < self.cooldown.get(sym, -1) and scores[sym] < 2.0 * threshold:
@@ -242,11 +257,15 @@ class Bot:
         # proceeds from this same reply cannot fund buys).
         names = held_names + candidates
         per_name = gross_target / max(1, len(names))
+        # Per-name cap grows with breadth: concentrate only when the whole
+        # complex confirms, stay diversified when a lone name is moving.
+        name_cap = min(MAX_WEIGHT, PER_NAME_CAP[0] + PER_NAME_CAP[1] * breadth)
         cash_budget = max(0, state.cash - int(CASH_RESERVE * state.equity))
-        score_sum = sum(max(scores[s], 0.0) for s in candidates) or 1.0
-        for sym in candidates:
-            tilt = 0.75 + 0.5 * (max(scores[sym], 0.0) / score_sum) * len(candidates) / max(1, len(candidates))
-            target = int(min(MAX_WEIGHT, per_name * tilt) * state.equity)
+        buys = candidates
+        score_sum = sum(max(scores[s], 0.0) for s in buys) or 1.0
+        for sym in buys:
+            tilt = 0.75 + 0.5 * (max(scores[sym], 0.0) / score_sum)
+            target = int(min(name_cap, per_name * tilt) * state.equity)
             spend = min(target, cash_budget, state.weight_room(sym))
             if spend <= 0:
                 continue
